@@ -1,0 +1,68 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bce_app
+    restart: unless-stopped
+    working_dir: /var/www
+    volumes:
+      - .:/var/www
+    networks:
+      - bce
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  nginx:
+    image: nginx:alpine
+    container_name: bce_nginx
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    volumes:
+      - .:/var/www
+      - ./docker/nginx/nginx.conf:/etc/nginx/conf.d/default.conf
+    networks:
+      - bce
+    depends_on:
+      - app
+
+  mysql:
+    image: mysql:8.0
+    container_name: bce_mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: booking_engine
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_USER: booking
+      MYSQL_PASSWORD: secret
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - bce
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-usecret", "-psecret"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: bce_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - bce
+
+networks:
+  bce:
+    driver: bridge
+
+volumes:
+  mysql_data:
