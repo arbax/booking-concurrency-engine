@@ -1,58 +1,84 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# Booking Concurrency Engine
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+A high-concurrency seat reservation system built to solve the race condition problem in booking platforms. When 100 users simultaneously request the last available seat, exactly one succeeds and the rest receive a `409 Conflict`.
 
-## About Laravel
+## The Problem
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+Distributed booking systems face a fundamental challenge: without atomic operations, two users can read `stock = 1` simultaneously, both pass the availability check, and both get confirmed — resulting in overselling.
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+Traditional solutions like database row locks create bottlenecks under high load. This engine uses Redis atomic operations to handle contention at the cache layer before it reaches the database.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+## Architecture
 
-## Learning Laravel
+Client → nginx → PHP-FPM (Laravel) → Redis (Lua atomic ops)  
+↓ (async)  
+MySQL (final record)
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+**Flow: Reserve → Pay → Confirm**
 
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+1. `POST /api/flights/{id}/reserve` — Lua script atomically checks stock, decrements it, and sets a user lock in a single `EVAL` call
+2. Payment gateway processes the transaction
+3. `POST /api/flights/{id}/callback` — On success, dispatches `FinalizeBookingJob` to write the confirmed booking to MySQL
 
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
+## Technical Decisions
 
-## Agentic Development
+**Why Lua scripts over transactions?**
+Redis `EVAL` executes atomically — no other command can run between the check and the decrement. This eliminates the TOCTOU (time-of-check/time-of-use) race condition without locks.
 
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
+**Why `SETNX` for stock initialization?**
+Prevents accidental overwrite if the stock key already exists in Redis (e.g. on re-deploy). Safe to call multiple times.
+
+**Why "Reserve then Pay" and not "Pay then Reserve"?**
+Charging a user before confirming seat availability creates refund complexity. The reservation hold (TTL 600s) guarantees the seat exists before payment is initiated.
+
+**Job retry strategy**
+`FinalizeBookingJob` retries 3 times with exponential backoff (10s → 30s → 60s). On permanent failure, `failed()` releases the Redis lock and returns the seat to stock — no manual intervention needed.
+
+**HTTP response codes**
+- `202 Accepted` — seat reserved, awaiting payment
+- `409 Conflict / SOLD_OUT` — no seats available
+- `409 Conflict / DUPLICATE_RESERVATION` — user already holds a reservation for this flight
+
+## Stack
+
+- PHP 8.4 / Laravel 11
+- Redis 7 (atomic Lua scripts)
+- MySQL 8
+- Docker / nginx
+
+## How to Run
 
 ```bash
-composer require laravel/boost --dev
+git clone https://github.com/arbax/booking-concurrency-engine.git
+cd booking-concurrency-engine
 
-php artisan boost:install
+cp .env.example .env
+docker-compose up -d --build
+
+docker exec bce_app php artisan key:generate
+docker exec bce_app php artisan migrate
+docker exec bce_app php artisan db:seed --class=FlightSeeder
+
+# start queue worker
+docker exec bce_app php artisan queue:work
 ```
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+**Reserve a seat:**
+```bash
+curl -X POST http://localhost:8080/api/flights/1/reserve \
+  -H "Content-Type: application/json" \
+  -d '{"user_id": 101}'
+```
 
-## Contributing
+**Run stress tests:**
+```bash
+docker exec bce_app php artisan test --filter=ConcurrencyStressTest
+```
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+## Test Results
+✓ user cannot double book  
+✓ atomic release works correctly  
+✓ double release does not inflate stock  
+✓ only one succeeds out of 100 concurrent http requests
 
-## Code of Conduct
-
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
-
-## Security Vulnerabilities
-
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
-
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+Tests: 4 passed — Duration: ~21s
